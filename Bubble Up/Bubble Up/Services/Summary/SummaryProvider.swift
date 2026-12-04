@@ -57,6 +57,8 @@ enum SummaryProviderError: Error, LocalizedError {
     case decodingFailed
     case networkError(Error)
     case contentTooShort
+    /// The provider declined to generate a response (safety refusal).
+    case refused(category: String?)
 
     var errorDescription: String? {
         switch self {
@@ -66,6 +68,8 @@ enum SummaryProviderError: Error, LocalizedError {
         case .decodingFailed: return "Failed to parse AI response"
         case .networkError(let error): return "Network error: \(error.localizedDescription)"
         case .contentTooShort: return "Content too short to summarize"
+        case .refused(let category):
+            return "The AI provider declined to summarize this content" + (category.map { " (\($0))" } ?? "")
         }
     }
 }

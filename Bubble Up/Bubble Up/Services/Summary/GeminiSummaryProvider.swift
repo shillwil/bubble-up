@@ -1,7 +1,7 @@
 import Foundation
 
 /// BYOK Gemini provider — calls Google's Gemini API directly.
-/// Default for link summaries using Gemini 3.1 Flash.
+/// Uses Gemini 4 Hydrogen (`Config.geminiSummaryModel`) for link and book summaries.
 struct GeminiSummaryProvider: SummaryProvider {
     let providerName = "Gemini"
     private let apiKey: String
@@ -13,18 +13,17 @@ struct GeminiSummaryProvider: SummaryProvider {
     }
 
     func generateLinkSummary(content: String, title: String?, url: String) async throws -> SummaryResult {
-        let model = Config.defaultLinkSummaryModel
         let prompt = buildLinkSummaryPrompt(content: content, title: title, url: url)
 
-        let responseText = try await callGeminiAPI(model: model, prompt: prompt, responseSchema: Self.linkSummarySchema)
+        let responseText = try await callGeminiAPI(prompt: prompt, responseSchema: Self.linkSummarySchema, timeout: 60)
         return try parseSummaryResult(from: responseText)
     }
 
     func generateBookSummary(title: String, author: String?, length: SummaryLength) async throws -> BookSummaryResult {
-        let model = Config.defaultLinkSummaryModel // Use flash for BYOK book summaries too
         let prompt = buildBookSummaryPrompt(title: title, author: author, length: length)
 
-        let responseText = try await callGeminiAPI(model: model, prompt: prompt, responseSchema: nil)
+        // Long-form output arrives in one non-streamed response.
+        let responseText = try await callGeminiAPI(prompt: prompt, responseSchema: nil, timeout: 180)
         return try parseBookSummaryResult(from: responseText)
     }
 
@@ -44,23 +43,28 @@ struct GeminiSummaryProvider: SummaryProvider {
             ],
             "estimatedReadTime": ["type": "integer", "description": "Estimated read time in minutes."]
         ],
-        "required": ["title", "summary", "bullets", "estimatedReadTime"],
-        "propertyOrdering": ["title", "summary", "bullets", "estimatedReadTime"]
+        "required": ["title", "summary", "bullets", "estimatedReadTime"]
     ]
 
     // MARK: - API Call
 
-    private func callGeminiAPI(model: String, prompt: String, responseSchema: [String: Any]?) async throws -> String {
-        let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)")!
+    private func callGeminiAPI(prompt: String, responseSchema: [String: Any]?, timeout: TimeInterval) async throws -> String {
+        let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(Config.geminiSummaryModel):generateContent")!
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 30
+        request.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        request.timeoutInterval = timeout
 
-        var generationConfig: [String: Any] = ["responseMimeType": "application/json"]
+        var generationConfig: [String: Any] = [
+            "responseMimeType": "application/json",
+            // Thinking can't be disabled on Gemini 4 and defaults to "high";
+            // "low" is the fastest setting and plenty for summarization.
+            "thinkingConfig": ["thinkingLevel": "low"]
+        ]
         if let schema = responseSchema {
-            generationConfig["responseSchema"] = schema
+            generationConfig["responseJsonSchema"] = schema
         }
 
         let body: [String: Any] = [
@@ -93,7 +97,9 @@ struct GeminiSummaryProvider: SummaryProvider {
               let candidates = json["candidates"] as? [[String: Any]],
               let content = candidates.first?["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]],
-              let text = parts.first?["text"] as? String else {
+              // Skip any thought-summary parts; the answer is the last text part.
+              let answerPart = parts.last(where: { ($0["thought"] as? Bool) != true && ($0["text"] as? String) != nil }),
+              let text = answerPart["text"] as? String else {
             throw SummaryProviderError.decodingFailed
         }
 

@@ -13,13 +13,20 @@ enum Config {
 
     static let appGroupIdentifier = "group.com.shillwil.bubble-up"
 
-    // MARK: - AI Defaults
+    // MARK: - AI Models (BYOK)
 
-    /// Default AI model for link summaries (F&F users via Edge Functions).
-    static let defaultLinkSummaryModel = "gemini-3.1-flash"
+    // Single place to bump model versions for the BYOK providers.
+    // F&F requests go through the `summarize-link` / `summarize-book`
+    // Edge Functions, which pin their own models server-side.
 
-    /// Default AI model for book summaries (F&F users via Edge Functions).
-    static let defaultBookSummaryModel = "claude-sonnet-4-6"
+    /// Anthropic model used by `ClaudeSummaryProvider`.
+    static let claudeSummaryModel = "claude-sonnet-5-5"
+
+    /// Google model used by `GeminiSummaryProvider`.
+    static let geminiSummaryModel = "gemini-4-hydrogen"
+
+    /// OpenAI model used by `OpenAISummaryProvider`.
+    static let openAISummaryModel = "gpt-6.2-sol"
 
     // MARK: - Request Scheduler
 

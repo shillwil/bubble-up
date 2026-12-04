@@ -1,6 +1,7 @@
 import Foundation
 
 /// BYOK OpenAI provider — calls OpenAI Chat Completions API directly.
+/// Uses GPT-6.2 Sol (`Config.openAISummaryModel`) for link and book summaries.
 struct OpenAISummaryProvider: SummaryProvider {
     let providerName = "OpenAI"
     private let apiKey: String
@@ -14,10 +15,10 @@ struct OpenAISummaryProvider: SummaryProvider {
     func generateLinkSummary(content: String, title: String?, url: String) async throws -> SummaryResult {
         let prompt = buildLinkSummaryPrompt(content: content, title: title, url: url)
         let responseText = try await callOpenAI(
-            model: "gpt-4o",
             systemPrompt: "You are a concise article summarizer. Always respond with valid JSON only.",
             userPrompt: prompt,
-            responseFormat: Self.linkSummarySchema
+            responseFormat: Self.linkSummarySchema,
+            timeout: 60
         )
         return try parseSummaryResult(from: responseText)
     }
@@ -25,10 +26,11 @@ struct OpenAISummaryProvider: SummaryProvider {
     func generateBookSummary(title: String, author: String?, length: SummaryLength) async throws -> BookSummaryResult {
         let prompt = buildBookSummaryPrompt(title: title, author: author, length: length)
         let responseText = try await callOpenAI(
-            model: "gpt-4o",
             systemPrompt: "You are a book summary expert. Always respond with valid JSON only.",
             userPrompt: prompt,
-            responseFormat: nil
+            responseFormat: Self.bookSummarySchema,
+            // Long-form output arrives in one non-streamed response.
+            timeout: 180
         )
         return try parseBookSummaryResult(from: responseText)
     }
@@ -60,20 +62,53 @@ struct OpenAISummaryProvider: SummaryProvider {
         ]
     ]
 
+    /// Structured-output schema for the book summary.
+    private static let bookSummarySchema: [String: Any] = [
+        "type": "json_schema",
+        "json_schema": [
+            "name": "BookSummary",
+            "strict": true,
+            "schema": [
+                "type": "object",
+                "additionalProperties": false,
+                "properties": [
+                    "summary": ["type": "string", "description": "A 2-3 sentence overview of the book."],
+                    "elevatorPitch": ["type": "string", "description": "One compelling sentence."],
+                    "pages": [
+                        "type": "array",
+                        "items": [
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": [
+                                "pageNumber": ["type": "integer"],
+                                "title": ["type": "string"],
+                                "content": ["type": "string"]
+                            ],
+                            "required": ["pageNumber", "title", "content"]
+                        ]
+                    ]
+                ],
+                "required": ["summary", "elevatorPitch", "pages"]
+            ]
+        ]
+    ]
+
     // MARK: - API Call
 
-    private func callOpenAI(model: String, systemPrompt: String, userPrompt: String, responseFormat: [String: Any]?) async throws -> String {
+    private func callOpenAI(systemPrompt: String, userPrompt: String, responseFormat: [String: Any], timeout: TimeInterval) async throws -> String {
         let url = URL(string: "https://api.openai.com/v1/chat/completions")!
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 60
+        request.timeoutInterval = timeout
 
         let body: [String: Any] = [
-            "model": model,
-            "response_format": responseFormat ?? ["type": "json_object"],
+            "model": Config.openAISummaryModel,
+            // Reasoning can't be turned off on this model; "low" keeps summaries fast.
+            "reasoning_effort": "low",
+            "response_format": responseFormat,
             "messages": [
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userPrompt]
