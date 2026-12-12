@@ -3,6 +3,8 @@ import CoreData
 
 /// Displays a generated book summary (short or full mode).
 /// Observes Core Data changes so the UI updates when the scheduler writes the summary.
+/// Once the summary has pages, the reader can switch between the scroll layout
+/// and a page-turn layout from the toolbar; the choice persists across launches.
 struct BookSummaryView: View {
     let itemID: UUID
     var showSaveButton: Bool
@@ -12,8 +14,10 @@ struct BookSummaryView: View {
     @Environment(LibraryItemsRepository.self) private var repository
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(SummaryReadingMode.storageKey) private var readingMode: SummaryReadingMode = .scroll
     @State private var showSavedConfirmation = false
     @State private var readingProgress: Double = 0
+    @State private var currentPage = 0
 
     init(itemID: UUID, showSaveButton: Bool = true, onDone: (() -> Void)? = nil) {
         self.itemID = itemID
@@ -27,52 +31,32 @@ struct BookSummaryView: View {
 
     private var item: LibraryItem? { items.first }
 
+    /// The scroll / page-turn choice is only offered once there are pages to turn.
+    private var offersReadingModes: Bool {
+        guard let item else { return false }
+        return item.summaryStatusEnum == .completed && !item.orderedPages.isEmpty
+    }
+
     var body: some View {
         Group {
             if let item {
+                let pages = item.orderedPages
+                let isPageTurn = offersReadingModes && readingMode == .pageTurn
+                // In page-turn mode progress is the position within the pages;
+                // the cover counts as the first page.
+                let pageProgress = SummaryReadingMode.pageProgress(
+                    currentPage: currentPage,
+                    pageCount: pages.count + 1
+                )
+
                 ZStack(alignment: .top) {
-                    ReadingProgressBar(progress: readingProgress)
+                    ReadingProgressBar(progress: isPageTurn ? pageProgress : readingProgress)
                         .zIndex(1)
 
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 24) {
-                            header(for: item)
-                            summaryContent(for: item)
-
-                            // Save / Done button (shown during generation flow, not when viewing from library)
-                            if showSaveButton && item.summaryStatusEnum == .completed {
-                                Button {
-                                    showSavedConfirmation = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                        if let onDone {
-                                            onDone()
-                                        } else {
-                                            dismiss()
-                                        }
-                                    }
-                                } label: {
-                                    Text(showSavedConfirmation ? "SAVED TO LIBRARY" : "SAVE & CLOSE")
-                                        .font(.buttonText())
-                                        .tracking(1.5)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 16)
-                                        .background(showSavedConfirmation ? Color.green : BubbleUpTheme.primary)
-                                        .foregroundColor(.white)
-                                        .clipShape(RoundedRectangle(cornerRadius: BubbleUpTheme.cornerRadiusSm))
-                                        .animation(.easeInOut, value: showSavedConfirmation)
-                                }
-                                .disabled(showSavedConfirmation)
-                            }
-                        }
-                        .padding(.horizontal, BubbleUpTheme.paddingHorizontal)
-                        .padding(.top, 24)
-                        .padding(.bottom, 60)
-                    }
-                    .onScrollGeometryChange(for: Double.self) { geo in
-                        let contentHeight = geo.contentSize.height - geo.containerSize.height
-                        return contentHeight > 0 ? geo.contentOffset.y / contentHeight : 0
-                    } action: { _, newValue in
-                        readingProgress = min(max(newValue, 0), 1)
+                    if isPageTurn {
+                        pageTurnLayout(for: item, pages: pages)
+                    } else {
+                        scrollLayout(for: item)
                     }
                 }
             } else {
@@ -80,61 +64,90 @@ struct BookSummaryView: View {
             }
         }
         .background(Color.bubbleUpBackground(for: colorScheme))
+        .toolbar {
+            if offersReadingModes {
+                ToolbarItem(placement: .topBarTrailing) {
+                    readingModeMenu
+                }
+            }
+        }
+        .onChange(of: readingMode) { _, _ in
+            // The scroll layout starts back at the top after a switch.
+            readingProgress = 0
+        }
     }
 
-    // MARK: - Header
+    // MARK: - Reading Mode
 
-    private func header(for item: LibraryItem) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Book cover image
-            if let thumbnailData = item.thumbnailData,
-               let uiImage = UIImage(data: thumbnailData) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(height: 200)
-                    .clipShape(RoundedRectangle(cornerRadius: BubbleUpTheme.cornerRadiusSm))
-                    .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
-                    .frame(maxWidth: .infinity)
-                    .padding(.bottom, 16)
-            } else if let thumbnailURL = item.thumbnailURL,
-                      let url = URL(string: thumbnailURL) {
-                AsyncImage(url: url) { phase in
-                    if case .success(let image) = phase {
-                        image
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(height: 200)
-                            .clipShape(RoundedRectangle(cornerRadius: BubbleUpTheme.cornerRadiusSm))
-                            .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
-                            .frame(maxWidth: .infinity)
-                            .padding(.bottom, 16)
-                    }
+    private var readingModeMenu: some View {
+        Menu {
+            Picker("Reading Mode", selection: $readingMode) {
+                ForEach(SummaryReadingMode.allCases, id: \.self) { mode in
+                    Label(mode.title, systemImage: mode.systemImage)
+                        .tag(mode)
                 }
             }
-
-            Text(item.title ?? "Book Summary")
-                .font(.display(32, weight: .bold))
+        } label: {
+            Image(systemName: readingMode.systemImage)
                 .foregroundColor(Color.bubbleUpText(for: colorScheme))
+        }
+        .accessibilityLabel("Reading mode")
+        .accessibilityValue(readingMode.title)
+    }
 
-            if let author = item.authorName {
-                Text(author.uppercased())
-                    .font(.metaLabel(13))
-                    .tracking(1.5)
-                    .foregroundColor(Color.bubbleUpTextMuted(for: colorScheme))
-            }
+    // MARK: - Scroll Layout
 
-            Text("BOOK SUMMARY")
-                .font(.metaLabel(12))
-                .tracking(2)
-                .foregroundColor(Color.bubbleUpTextMuted(for: colorScheme))
+    private func scrollLayout(for item: LibraryItem) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                BookSummaryHeader(item: item)
+                summaryContent(for: item)
 
-            if !item.tagsArray.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(item.tagsArray, id: \.self) { tag in
-                        TagPill(label: tag)
+                // Save / Done button (shown during generation flow, not when viewing from library)
+                if showSaveButton && item.summaryStatusEnum == .completed {
+                    SaveAndCloseButton(isSaved: showSavedConfirmation) {
+                        saveAndClose()
                     }
                 }
+            }
+            .padding(.horizontal, BubbleUpTheme.paddingHorizontal)
+            .padding(.top, 24)
+            .padding(.bottom, 60)
+        }
+        .onScrollGeometryChange(for: Double.self) { geo in
+            let contentHeight = geo.contentSize.height - geo.containerSize.height
+            return contentHeight > 0 ? geo.contentOffset.y / contentHeight : 0
+        } action: { _, newValue in
+            readingProgress = min(max(newValue, 0), 1)
+        }
+    }
+
+    // MARK: - Page-Turn Layout
+
+    /// Cover / overview page first, then one page per key idea. The save
+    /// button sits at the end of the last page.
+    private func pageTurnLayout(for item: LibraryItem, pages: [PagedItem]) -> some View {
+        SummaryPageTurnView(pages: pages, currentPage: $currentPage) {
+            BookSummaryHeader(item: item)
+            BookSummaryOverview(item: item)
+        } lastPageFooter: {
+            if showSaveButton {
+                SaveAndCloseButton(isSaved: showSavedConfirmation) {
+                    saveAndClose()
+                }
+            }
+        }
+    }
+
+    // MARK: - Save
+
+    private func saveAndClose() {
+        showSavedConfirmation = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if let onDone {
+                onDone()
+            } else {
+                dismiss()
             }
         }
     }
@@ -148,41 +161,12 @@ struct BookSummaryView: View {
             // .skipped doesn't occur for book summaries (no URL extraction step),
             // but we route it through the completed renderer defensively so future
             // short-content code paths don't surprise this view.
-            // Elevator pitch as blockquote
-            if let firstBullet = item.summaryBulletsArray.first, !firstBullet.isEmpty {
-                ArticleBlockquote(text: firstBullet)
-            }
-
-            // Full summary
-            if let summary = item.summary, !summary.isEmpty {
-                Text(summary)
-                    .font(.bodyText(17))
-                    .foregroundColor(Color.bubbleUpText(for: colorScheme))
-                    .lineSpacing(8)
-            }
+            BookSummaryOverview(item: item)
 
             // Pages
             let pages = item.orderedPages
             if !pages.isEmpty {
-                Divider().padding(.vertical, 8)
-
-                Text("Key Ideas")
-                    .font(.display(24, weight: .bold))
-                    .foregroundColor(Color.bubbleUpText(for: colorScheme))
-
-                ForEach(pages) { page in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(page.pageTitle ?? "")
-                            .font(.display(20, weight: .bold))
-                            .foregroundColor(Color.bubbleUpText(for: colorScheme))
-
-                        Text(page.content ?? "")
-                            .font(.bodyText(17))
-                            .foregroundColor(Color.bubbleUpText(for: colorScheme))
-                            .lineSpacing(6)
-                    }
-                    .padding(.vertical, 8)
-                }
+                KeyIdeasSection(pages: pages)
             }
 
         case .pending, .generating:

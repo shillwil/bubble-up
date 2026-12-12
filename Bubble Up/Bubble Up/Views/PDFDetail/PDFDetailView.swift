@@ -14,6 +14,7 @@ struct PDFDetailView: View {
     @State private var isLoadingText = false
     @State private var pdfCurrentPage: Int = 0
     @State private var pdfTotalPages: Int = 0
+    @State private var showSummaryPages = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -53,6 +54,9 @@ struct PDFDetailView: View {
         }
         .sheet(isPresented: $showPDFViewer) {
             pdfViewerSheet
+        }
+        .fullScreenCover(isPresented: $showSummaryPages) {
+            SummaryPagesReaderView(item: item)
         }
     }
 
@@ -123,6 +127,14 @@ struct PDFDetailView: View {
             } else if item.summaryStatusEnum == .pending || item.summaryStatusEnum == .generating {
                 LoadingStateView("Generating summary")
                     .frame(height: 200)
+            }
+
+            // Paged summary (long PDFs only)
+            let summaryPages = item.orderedPages
+            if !summaryPages.isEmpty {
+                KeyIdeasSection(pages: summaryPages) {
+                    showSummaryPages = true
+                }
             }
 
             // Extracted rich text

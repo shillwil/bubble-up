@@ -15,8 +15,6 @@ struct SummaryPageTurnView<Cover: View, LastPageFooter: View>: View {
     private let cover: Cover
     private let lastPageFooter: LastPageFooter
 
-    @Environment(\.colorScheme) private var colorScheme
-
     init(
         pages: [PagedItem],
         currentPage: Binding<Int>,
@@ -70,7 +68,7 @@ struct SummaryPageTurnView<Cover: View, LastPageFooter: View>: View {
                 cover
 
                 if !pages.isEmpty {
-                    turnPageHint
+                    TurnPageHint(pageCount: pages.count)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -79,11 +77,17 @@ struct SummaryPageTurnView<Cover: View, LastPageFooter: View>: View {
             .padding(.bottom, 60)
         }
     }
+}
 
-    /// Quiet pointer to what follows the cover.
-    private var turnPageHint: some View {
+/// Quiet pointer on the cover page to the pages that follow it.
+/// A view of its own so it reads the color scheme from inside the hosted page.
+private struct TurnPageHint: View {
+    let pageCount: Int
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         HStack(spacing: 8) {
-            Text(pages.count == 1 ? "1 KEY IDEA" : "\(pages.count) KEY IDEAS")
+            Text(pageCount == 1 ? "1 KEY IDEA" : "\(pageCount) KEY IDEAS")
                 .tracking(2)
             Image(systemName: "chevron.forward")
         }
