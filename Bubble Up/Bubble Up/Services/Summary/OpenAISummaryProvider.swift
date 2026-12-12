@@ -1,7 +1,7 @@
 import Foundation
 
 /// BYOK OpenAI provider — calls OpenAI Chat Completions API directly.
-/// Uses GPT-6.2 Sol (`Config.openAISummaryModel`) for link and book summaries.
+/// Uses GPT-6.2 Sol (`Config.openAISummaryModel`) for link, book, and document summaries.
 struct OpenAISummaryProvider: SummaryProvider {
     let providerName = "OpenAI"
     private let apiKey: String
@@ -33,6 +33,30 @@ struct OpenAISummaryProvider: SummaryProvider {
             timeout: 180
         )
         return try parseBookSummaryResult(from: responseText)
+    }
+
+    func generateDocumentSummary(
+        content: String,
+        title: String?,
+        url: String,
+        documentPageCount: Int,
+        summaryPageCount: Int
+    ) async throws -> DocumentSummaryResult {
+        let prompt = buildDocumentSummaryPrompt(
+            content: content,
+            title: title,
+            url: url,
+            documentPageCount: documentPageCount,
+            summaryPageCount: summaryPageCount
+        )
+        let responseText = try await callOpenAI(
+            systemPrompt: "You are a document summary expert. Always respond with valid JSON only.",
+            userPrompt: prompt,
+            responseFormat: Self.documentSummarySchema,
+            // Long-form output arrives in one non-streamed response.
+            timeout: 180
+        )
+        return try parseDocumentSummaryResult(from: responseText)
     }
 
     // MARK: - Response schemas
@@ -89,6 +113,46 @@ struct OpenAISummaryProvider: SummaryProvider {
                     ]
                 ],
                 "required": ["summary", "elevatorPitch", "pages"]
+            ]
+        ]
+    ]
+
+    /// Structured-output schema for the document summary: the link summary
+    /// fields plus book-style pages. The number of pages varies per document,
+    /// so it is set in the prompt rather than here.
+    private static let documentSummarySchema: [String: Any] = [
+        "type": "json_schema",
+        "json_schema": [
+            "name": "DocumentSummary",
+            "strict": true,
+            "schema": [
+                "type": "object",
+                "additionalProperties": false,
+                "properties": [
+                    "title": ["type": "string", "description": "A concise 3-8 word title capturing the document's subject."],
+                    "summary": ["type": "string", "description": "A 2-3 sentence overview of the whole document."],
+                    "bullets": [
+                        "type": "array",
+                        "items": ["type": "string"],
+                        "description": "Exactly 3 bullet points highlighting key takeaways."
+                    ],
+                    "estimatedReadTime": ["type": ["integer", "null"], "description": "Estimated time in minutes to read the original document."],
+                    "pages": [
+                        "type": "array",
+                        "description": "The summary pages, in document order, numbered from 1.",
+                        "items": [
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": [
+                                "pageNumber": ["type": "integer"],
+                                "title": ["type": "string"],
+                                "content": ["type": "string"]
+                            ],
+                            "required": ["pageNumber", "title", "content"]
+                        ]
+                    ]
+                ],
+                "required": ["title", "summary", "bullets", "estimatedReadTime", "pages"]
             ]
         ]
     ]
@@ -167,6 +231,33 @@ struct OpenAISummaryProvider: SummaryProvider {
         """
     }
 
+    private func buildDocumentSummaryPrompt(
+        content: String,
+        title: String?,
+        url: String,
+        documentPageCount: Int,
+        summaryPageCount: Int
+    ) -> String {
+        """
+        Summarize the following \(documentPageCount)-page document. Return a JSON object:
+        {"title": "concise 3-8 word title", "summary": "2-3 sentences", "bullets": ["point 1", "point 2", "point 3"], "estimatedReadTime": 45, "pages": [{"pageNumber": 1, "title": "...", "content": "..."}]}
+
+        For "title": a concise, descriptive 3-8 word title that captures the document's subject. If a Title is provided below and is descriptive, you may return a lightly shortened version of it; otherwise generate one from the content.
+        For "summary": a 2-3 sentence overview of the whole document.
+        For "bullets": exactly 3 key takeaways, one sentence each.
+        For "estimatedReadTime": the minutes needed to read the original \(documentPageCount)-page document.
+        For "pages": exactly \(summaryPageCount) pages, numbered 1 to \(summaryPageCount), in document order. Each page covers a distinct part or theme of the document, with a short title and 2-4 paragraphs (300-500 words).
+
+        The content below is either the full document text or sections sampled evenly across the document. Each sampled section starts with a marker line such as [Pages 41-80 of 320] and may hold only the beginning of that page range. The markers are not part of the document, so do not quote or mention them. Base everything on the provided text, not on outside knowledge.
+
+        Title: \(title ?? "Unknown")
+        URL: \(url)
+
+        Content:
+        \(content)
+        """
+    }
+
     private func parseSummaryResult(from text: String) throws -> SummaryResult {
         guard let data = text.data(using: .utf8) else { throw SummaryProviderError.decodingFailed }
         let result = try JSONDecoder().decode(SummaryResult.self, from: data)
@@ -179,5 +270,14 @@ struct OpenAISummaryProvider: SummaryProvider {
     private func parseBookSummaryResult(from text: String) throws -> BookSummaryResult {
         guard let data = text.data(using: .utf8) else { throw SummaryProviderError.decodingFailed }
         return try JSONDecoder().decode(BookSummaryResult.self, from: data)
+    }
+
+    private func parseDocumentSummaryResult(from text: String) throws -> DocumentSummaryResult {
+        guard let data = text.data(using: .utf8) else { throw SummaryProviderError.decodingFailed }
+        let result = try JSONDecoder().decode(DocumentSummaryResult.self, from: data)
+        if result.title == nil || result.title?.isEmpty == true {
+            print("⚠️ [OpenAI] missing/empty title in document summary — raw text: \(text.prefix(400))")
+        }
+        return result
     }
 }

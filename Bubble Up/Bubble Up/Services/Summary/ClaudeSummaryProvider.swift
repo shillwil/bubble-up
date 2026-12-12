@@ -1,7 +1,7 @@
 import Foundation
 
 /// BYOK Claude provider — calls Anthropic Messages API directly.
-/// Uses Claude Sonnet 5.5 (`Config.claudeSummaryModel`) for link and book summaries.
+/// Uses Claude Sonnet 5.5 (`Config.claudeSummaryModel`) for link, book, and document summaries.
 struct ClaudeSummaryProvider: SummaryProvider {
     let providerName = "Claude"
     private let apiKey: String
@@ -37,6 +37,31 @@ struct ClaudeSummaryProvider: SummaryProvider {
             timeout: 300
         )
         return try parseBookSummaryResult(from: responseText)
+    }
+
+    func generateDocumentSummary(
+        content: String,
+        title: String?,
+        url: String,
+        documentPageCount: Int,
+        summaryPageCount: Int
+    ) async throws -> DocumentSummaryResult {
+        let prompt = buildDocumentSummaryPrompt(
+            content: content,
+            title: title,
+            url: url,
+            documentPageCount: documentPageCount,
+            summaryPageCount: summaryPageCount
+        )
+        let responseText = try await callClaudeAPI(
+            systemPrompt: "You are a document summary expert who creates clear, page-by-page breakdowns of long documents.",
+            userPrompt: prompt,
+            schema: Self.documentSummarySchema,
+            effort: "medium",
+            // Long-form output arrives in one non-streamed response.
+            timeout: 300
+        )
+        return try parseDocumentSummaryResult(from: responseText)
     }
 
     // MARK: - Response schemas
@@ -93,6 +118,47 @@ struct ClaudeSummaryProvider: SummaryProvider {
             ]
         ],
         "required": ["summary", "elevatorPitch", "pages"]
+    ]
+
+    /// Link-style fields plus book-style pages. The number of pages varies
+    /// per document, so it is set in the prompt rather than here.
+    private static let documentSummarySchema: [String: Any] = [
+        "type": "object",
+        "additionalProperties": false,
+        "properties": [
+            "title": [
+                "type": "string",
+                "description": "A concise 3-8 word title capturing the subject. MUST always be present."
+            ],
+            "summary": [
+                "type": "string",
+                "description": "A 2-3 sentence overview of the whole document."
+            ],
+            "bullets": [
+                "type": "array",
+                "items": ["type": "string"],
+                "description": "Exactly 3 single-sentence bullet points with key takeaways."
+            ],
+            "estimatedReadTime": [
+                "type": "integer",
+                "description": "Estimated time in minutes to read the original document."
+            ],
+            "pages": [
+                "type": "array",
+                "description": "The summary pages, in document order, numbered from 1.",
+                "items": [
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": [
+                        "pageNumber": ["type": "integer"],
+                        "title": ["type": "string"],
+                        "content": ["type": "string"]
+                    ],
+                    "required": ["pageNumber", "title", "content"]
+                ]
+            ]
+        ],
+        "required": ["title", "summary", "bullets", "estimatedReadTime", "pages"]
     ]
 
     // MARK: - API Call
@@ -231,6 +297,46 @@ struct ClaudeSummaryProvider: SummaryProvider {
         """
     }
 
+    private func buildDocumentSummaryPrompt(
+        content: String,
+        title: String?,
+        url: String,
+        documentPageCount: Int,
+        summaryPageCount: Int
+    ) -> String {
+        """
+        Summarize the following document, which is \(documentPageCount) pages long. Return your response as a JSON object with this exact structure:
+        {
+            "title": "Concise 3-8 word title",
+            "summary": "A 2-3 sentence overview of the whole document",
+            "bullets": ["key takeaway 1", "key takeaway 2", "key takeaway 3"],
+            "estimatedReadTime": 45,
+            "pages": [
+                {"pageNumber": 1, "title": "Short Page Title", "content": "2-4 paragraphs..."},
+                {"pageNumber": 2, "title": "Another Page Title", "content": "..."}
+            ]
+        }
+
+        Rules:
+        - title is a concise, descriptive 3-8 word title capturing the document's subject. If the Title below is descriptive, you may return a lightly shortened version of it; otherwise generate one from the content.
+        - The summary should be 2-3 sentences giving an overview of the whole document
+        - Provide exactly 3 bullet points, each one sentence, highlighting key takeaways
+        - estimatedReadTime is the time in minutes to read the original \(documentPageCount)-page document
+        - Include exactly \(summaryPageCount) pages, numbered 1 to \(summaryPageCount), following the order of the document
+        - Each page should cover a distinct part or theme of the document, with a short title and 2-4 rich paragraphs of substantive content (300-500 words per page)
+        - The document content below is either the full text or sections sampled evenly across the document. Each sampled section starts with a marker line such as [Pages 41-80 of 320] and may hold only the beginning of that page range. The markers are not part of the document, so do not quote or mention them.
+        - Base everything on the provided text. Do not add facts from outside knowledge.
+        - Write in an engaging, accessible style
+        - Return ONLY the JSON object, no other text
+
+        Title: \(title ?? "Unknown")
+        URL: \(url)
+
+        Document content:
+        \(content)
+        """
+    }
+
     // MARK: - Parsing
 
     private func parseSummaryResult(from text: String) throws -> SummaryResult {
@@ -245,5 +351,14 @@ struct ClaudeSummaryProvider: SummaryProvider {
     private func parseBookSummaryResult(from text: String) throws -> BookSummaryResult {
         guard let data = text.data(using: .utf8) else { throw SummaryProviderError.decodingFailed }
         return try JSONDecoder().decode(BookSummaryResult.self, from: data)
+    }
+
+    private func parseDocumentSummaryResult(from text: String) throws -> DocumentSummaryResult {
+        guard let data = text.data(using: .utf8) else { throw SummaryProviderError.decodingFailed }
+        let result = try JSONDecoder().decode(DocumentSummaryResult.self, from: data)
+        if result.title == nil || result.title?.isEmpty == true {
+            print("⚠️ [Claude] missing/empty title in document summary — raw text: \(text.prefix(400))")
+        }
+        return result
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// BYOK Gemini provider — calls Google's Gemini API directly.
-/// Uses Gemini 4 Hydrogen (`Config.geminiSummaryModel`) for link and book summaries.
+/// Uses Gemini 4 Hydrogen (`Config.geminiSummaryModel`) for link, book, and document summaries.
 struct GeminiSummaryProvider: SummaryProvider {
     let providerName = "Gemini"
     private let apiKey: String
@@ -27,6 +27,26 @@ struct GeminiSummaryProvider: SummaryProvider {
         return try parseBookSummaryResult(from: responseText)
     }
 
+    func generateDocumentSummary(
+        content: String,
+        title: String?,
+        url: String,
+        documentPageCount: Int,
+        summaryPageCount: Int
+    ) async throws -> DocumentSummaryResult {
+        let prompt = buildDocumentSummaryPrompt(
+            content: content,
+            title: title,
+            url: url,
+            documentPageCount: documentPageCount,
+            summaryPageCount: summaryPageCount
+        )
+
+        // Long-form output arrives in one non-streamed response.
+        let responseText = try await callGeminiAPI(prompt: prompt, responseSchema: Self.documentSummarySchema, timeout: 180)
+        return try parseDocumentSummaryResult(from: responseText)
+    }
+
     // MARK: - Response schema
 
     /// Forces Gemini to include every field — previously the model would
@@ -44,6 +64,37 @@ struct GeminiSummaryProvider: SummaryProvider {
             "estimatedReadTime": ["type": "integer", "description": "Estimated read time in minutes."]
         ],
         "required": ["title", "summary", "bullets", "estimatedReadTime"]
+    ]
+
+    /// Link-style fields plus book-style pages, so Gemini can't drop either
+    /// part. The number of pages varies per document, so it is set in the
+    /// prompt rather than here.
+    private static let documentSummarySchema: [String: Any] = [
+        "type": "object",
+        "properties": [
+            "title": ["type": "string", "description": "A concise 3-8 word title capturing the document's subject."],
+            "summary": ["type": "string", "description": "A 2-3 sentence overview of the whole document."],
+            "bullets": [
+                "type": "array",
+                "items": ["type": "string"],
+                "description": "Exactly 3 bullet points highlighting key takeaways."
+            ],
+            "estimatedReadTime": ["type": "integer", "description": "Estimated time in minutes to read the original document."],
+            "pages": [
+                "type": "array",
+                "items": [
+                    "type": "object",
+                    "properties": [
+                        "pageNumber": ["type": "integer"],
+                        "title": ["type": "string", "description": "A short title for this page."],
+                        "content": ["type": "string", "description": "2-4 paragraphs covering one part or theme of the document."]
+                    ],
+                    "required": ["pageNumber", "title", "content"]
+                ],
+                "description": "The summary pages, in document order, numbered from 1."
+            ]
+        ],
+        "required": ["title", "summary", "bullets", "estimatedReadTime", "pages"]
     ]
 
     // MARK: - API Call
@@ -161,6 +212,45 @@ struct GeminiSummaryProvider: SummaryProvider {
         """
     }
 
+    private func buildDocumentSummaryPrompt(
+        content: String,
+        title: String?,
+        url: String,
+        documentPageCount: Int,
+        summaryPageCount: Int
+    ) -> String {
+        """
+        Summarize the following document, which is \(documentPageCount) pages long. Return your response as a JSON object with this exact structure:
+        {
+            "title": "Concise 3-8 word title",
+            "summary": "A 2-3 sentence overview of the whole document",
+            "bullets": ["key takeaway 1", "key takeaway 2", "key takeaway 3"],
+            "estimatedReadTime": 45,
+            "pages": [
+                {"pageNumber": 1, "title": "Short Page Title", "content": "2-4 paragraphs covering this part of the document..."},
+                {"pageNumber": 2, "title": "Another Page Title", "content": "..."}
+            ]
+        }
+
+        Rules:
+        - title is a concise, descriptive 3-8 word title capturing the document's subject. If the Title below is descriptive, you may return a lightly shortened version of it; otherwise generate one from the content.
+        - The summary should be 2-3 sentences giving an overview of the whole document
+        - Provide exactly 3 bullet points, each one sentence, highlighting key takeaways
+        - estimatedReadTime is in minutes, estimate the time to read the original \(documentPageCount)-page document
+        - Include exactly \(summaryPageCount) pages, numbered 1 to \(summaryPageCount), following the order of the document
+        - Each page should cover a distinct part or theme of the document, with a short title and 2-4 paragraphs of substantive content (300-500 words per page)
+        - The document content below is either the full text or sections sampled evenly across the document. Each sampled section starts with a marker line such as [Pages 41-80 of 320] and may hold only the beginning of that page range. The markers are not part of the document, so do not quote or mention them.
+        - Base everything on the provided text. Do not add facts from outside knowledge.
+        - Return ONLY the JSON object, no other text
+
+        Title: \(title ?? "Unknown")
+        URL: \(url)
+
+        Document content:
+        \(content)
+        """
+    }
+
     // MARK: - Response Parsing
 
     private func parseSummaryResult(from text: String) throws -> SummaryResult {
@@ -184,6 +274,21 @@ struct GeminiSummaryProvider: SummaryProvider {
         }
         do {
             return try JSONDecoder().decode(BookSummaryResult.self, from: data)
+        } catch {
+            throw SummaryProviderError.decodingFailed
+        }
+    }
+
+    private func parseDocumentSummaryResult(from text: String) throws -> DocumentSummaryResult {
+        guard let data = text.data(using: .utf8) else {
+            throw SummaryProviderError.decodingFailed
+        }
+        do {
+            let result = try JSONDecoder().decode(DocumentSummaryResult.self, from: data)
+            if result.title == nil || result.title?.isEmpty == true {
+                print("⚠️ [Gemini] missing/empty title in document summary — raw text: \(text.prefix(400))")
+            }
+            return result
         } catch {
             throw SummaryProviderError.decodingFailed
         }
