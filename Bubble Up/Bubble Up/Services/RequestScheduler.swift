@@ -6,6 +6,10 @@ actor RequestScheduler {
     private let persistenceController: PersistenceController
     private let keychainService: KeychainService
     private var isProcessing = false
+    /// Set when `processQueue` is called while a pass is already running.
+    private var needsAnotherPass = false
+    /// The single scheduled re-run of the queue for the earliest pending backoff.
+    private var retryWakeUpTask: Task<Void, Never>?
     var syncEngine: SyncEngine?
 
     init(persistenceController: PersistenceController, keychainService: KeychainService) {
@@ -49,31 +53,51 @@ actor RequestScheduler {
 
     /// Process the next batch of pending requests.
     func processQueue() async {
-        guard !isProcessing else { return }
+        guard !isProcessing else {
+            // The running loop may already be past its last fetch, so ask it
+            // for one more pass instead of dropping this notification.
+            needsAnotherPass = true
+            return
+        }
         isProcessing = true
         defer { isProcessing = false }
 
         let context = persistenceController.newBackgroundContext()
 
         while true {
-            let requests: [PendingRequestSnapshot] = await context.perform {
+            needsAnotherPass = false
+
+            let batch: (requests: [PendingRequestSnapshot], nextRetryAt: Date?) = await context.perform {
+                // Requests are updated through other contexts while they run;
+                // drop anything cached here so retry dates are read fresh.
+                context.refreshAllObjects()
+
                 let fetchRequest = PendingRequest.fetchRequest()
                 fetchRequest.predicate = NSPredicate(format: "status == %@", RequestStatus.pending.rawValue)
-                fetchRequest.sortDescriptors = [
-                    NSSortDescriptor(key: "priority", ascending: true),
-                    NSSortDescriptor(key: "createdAt", ascending: true)
-                ]
-                fetchRequest.fetchLimit = Config.maxConcurrentRequests
 
-                guard let results = try? context.fetch(fetchRequest) else { return [] }
+                guard let pending = try? context.fetch(fetchRequest) else { return ([], nil) }
 
                 let now = Date()
-                let ready = results.filter { request in
-                    if let nextRetry = request.nextRetryAt {
-                        return now >= nextRetry
+
+                // Select what is ready before applying the concurrency limit,
+                // so requests waiting out a backoff cannot starve the ready
+                // ones queued behind them.
+                let ready = pending
+                    .filter { request in
+                        if let nextRetry = request.nextRetryAt {
+                            return now >= nextRetry
+                        }
+                        return true
                     }
-                    return true
-                }
+                    .sorted { lhs, rhs in
+                        let lhsRank = Self.queueRank(of: lhs.priorityEnum)
+                        let rhsRank = Self.queueRank(of: rhs.priorityEnum)
+                        if lhsRank != rhsRank {
+                            return lhsRank < rhsRank
+                        }
+                        return (lhs.createdAt ?? .distantPast) < (rhs.createdAt ?? .distantPast)
+                    }
+                    .prefix(Config.maxConcurrentRequests)
 
                 for request in ready {
                     request.statusEnum = .inProgress
@@ -81,19 +105,54 @@ actor RequestScheduler {
                 }
                 try? context.save()
 
-                return ready.compactMap { PendingRequestSnapshot(from: $0) }
+                let nextRetryAt = pending
+                    .compactMap { $0.nextRetryAt }
+                    .filter { $0 > now }
+                    .min()
+
+                return (ready.compactMap { PendingRequestSnapshot(from: $0) }, nextRetryAt)
             }
 
-            guard !requests.isEmpty else { break }
-
-            await withTaskGroup(of: Void.self) { group in
-                for snapshot in requests {
-                    group.addTask {
-                        await self.processRequest(snapshot)
+            if !batch.requests.isEmpty {
+                await withTaskGroup(of: Void.self) { group in
+                    for snapshot in batch.requests {
+                        group.addTask {
+                            await self.processRequest(snapshot)
+                        }
                     }
                 }
+                continue
             }
+
+            // Nothing is ready. Whatever is still pending is waiting out a
+            // backoff, and nothing else re-runs the queue when that expires.
+            scheduleRetryWakeUp(at: batch.nextRetryAt)
+
+            if !needsAnotherPass { break }
         }
+    }
+
+    /// Schedules the one wake-up that re-runs the queue at `date`, replacing
+    /// any earlier one. Pass nil when no pending request is in backoff.
+    private func scheduleRetryWakeUp(at date: Date?) {
+        retryWakeUpTask?.cancel()
+        retryWakeUpTask = nil
+        guard let date else { return }
+
+        let delay = max(date.timeIntervalSinceNow, 0)
+        retryWakeUpTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            await self?.retryWakeUpDidFire()
+        }
+    }
+
+    private func retryWakeUpDidFire() async {
+        // Cancelled means a newer wake-up replaced this one.
+        guard !Task.isCancelled else { return }
+        // This task goes on to run the queue itself. Forget it first, so the
+        // rescheduling at the end of that run cannot cancel it mid-pass.
+        retryWakeUpTask = nil
+        await processQueue()
     }
 
     // MARK: - Request Processing
@@ -104,8 +163,8 @@ actor RequestScheduler {
         do {
             if snapshot.requestType == "link_summary" {
                 try await processLinkSummary(snapshot, context: context)
-            } else if snapshot.requestType == "book_summary" {
-                try await processBookSummary(snapshot, context: context)
+            } else if let length = SummaryLength(bookRequestType: snapshot.requestType) {
+                try await processBookSummary(snapshot, length: length, context: context)
             } else if snapshot.requestType == "youtube_summary" {
                 try await processYouTubeSummary(snapshot, context: context)
             } else if snapshot.requestType == "pdf_summary" {
@@ -267,7 +326,11 @@ actor RequestScheduler {
         }
     }
 
-    private func processBookSummary(_ snapshot: PendingRequestSnapshot, context: NSManagedObjectContext) async throws {
+    private func processBookSummary(
+        _ snapshot: PendingRequestSnapshot,
+        length: SummaryLength,
+        context: NSManagedObjectContext
+    ) async throws {
         let itemInfo: (title: String?, author: String?) = await context.perform {
             let fetchRequest = LibraryItem.fetchRequest()
             fetchRequest.predicate = NSPredicate(format: "id == %@", snapshot.libraryItemID as CVarArg)
@@ -286,7 +349,7 @@ actor RequestScheduler {
         let result = try await provider.generateBookSummary(
             title: title,
             author: itemInfo.author,
-            length: .full
+            length: length
         )
 
         await context.perform {
@@ -359,29 +422,43 @@ actor RequestScheduler {
             }
         }
 
-        // 3. Generate summary — prefer sending the YouTube URL directly to Gemini
-        // (Google/Gemini can watch and analyze YouTube videos natively).
-        // Fall back to transcript only if the URL-based approach fails.
+        // 3. Generate summary from the transcript. No provider is sent the
+        // video itself, so a prompt holding only the URL gets a summary
+        // guessed from the title. Without a transcript, pass along the
+        // metadata we do have and say plainly that it is all there is.
         let provider = getSummaryProvider(for: snapshot.requestType)
 
-        let urlContent = "YouTube video URL: \(urlString)\n\nPlease watch/analyze this YouTube video and provide a summary."
+        let summaryContent: String
+        if !transcript.isEmpty {
+            summaryContent = transcript
+        } else {
+            // With neither a transcript nor a title there is nothing to
+            // summarize (the page fetch most likely failed), so retry with
+            // backoff rather than store a summary of a bare URL.
+            guard let knownTitle = extractedTitle, !knownTitle.isEmpty,
+                  knownTitle != LibraryItem.titlePlaceholder else {
+                throw SummaryProviderError.contentTooShort
+            }
 
-        var result: SummaryResult
-        do {
-            result = try await provider.generateLinkSummary(
-                content: urlContent,
-                title: extractedTitle,
-                url: urlString
-            )
-        } catch {
-            // URL-based analysis failed — fall back to transcript if available
-            guard !transcript.isEmpty else { throw error }
-            result = try await provider.generateLinkSummary(
-                content: transcript,
-                title: extractedTitle,
-                url: urlString
-            )
+            var lines = [
+                "This is a YouTube video. No transcript is available for it, and the video itself cannot be watched or analyzed. The only information available is the metadata below.",
+                ""
+            ]
+            lines.append("Title: \(knownTitle)")
+            if let channel = extracted.authorName, !channel.isEmpty {
+                lines.append("Channel: \(channel)")
+            }
+            lines.append("URL: \(urlString)")
+            lines.append("")
+            lines.append("Summarize only what the title and metadata above support, and state that no transcript was available. Do not invent or guess specifics about what is said or shown in the video.")
+            summaryContent = lines.joined(separator: "\n")
         }
+
+        let result = try await provider.generateLinkSummary(
+            content: summaryContent,
+            title: extractedTitle,
+            url: urlString
+        )
 
         // 4. Write result back
         await context.perform {
@@ -427,13 +504,26 @@ actor RequestScheduler {
             throw SummaryProviderError.contentTooShort
         }
 
-        // 3. Extract content if not already cached
         var content = itemInfo.rawContent ?? ""
         var extractedTitle = itemInfo.title
 
-        if content.isEmpty {
-            let processor = PDFProcessor()
-            let extracted = try await processor.extractContent(from: sourceURL)
+        // 3. Load the PDF once. Text extraction, the thumbnail, and the paged
+        //    summary source below all read from the same bytes.
+        let processor = PDFProcessor()
+        let pdfData: Data?
+        do {
+            pdfData = try await PDFProcessor.loadData(from: sourceURL)
+        } catch {
+            // On a retry the text is already cached, so a failed load only
+            // costs the paged summary. Without cached text there is nothing
+            // to summarize.
+            guard !content.isEmpty else { throw error }
+            pdfData = nil
+        }
+
+        // 4. Extract content if not already cached
+        if content.isEmpty, let pdfData {
+            let extracted = try processor.extractContent(from: pdfData, sourceURL: sourceURL)
             content = extracted.textContent ?? ""
 
             if extractedTitle == LibraryItem.titlePlaceholder || extractedTitle?.isEmpty == true {
@@ -441,13 +531,6 @@ actor RequestScheduler {
             }
 
             // Generate thumbnail from PDF first page
-            let pdfData: Data
-            if sourceURL.isFileURL {
-                pdfData = try Data(contentsOf: sourceURL)
-            } else {
-                let (downloaded, _) = try await URLSession.shared.data(from: sourceURL)
-                pdfData = downloaded
-            }
             let thumbnailData = processor.generateThumbnail(from: pdfData)
 
             // Cache extracted content and metadata
@@ -483,26 +566,61 @@ actor RequestScheduler {
             content = "PDF document titled: \(extractedTitle ?? sourceURL.lastPathComponent). The PDF contains scanned images without extractable text. Please provide a brief description based on the title."
         }
 
-        // 4. Generate summary
+        // 5. Generate summary and write it back. A long document gets a paged
+        //    summary whose length grows with the document, on top of the
+        //    usual title/summary/bullets; shorter ones keep the plain summary.
         let urlString = itemInfo.url ?? sourceURL.absoluteString
         let provider = getSummaryProvider(for: snapshot.requestType)
-        let result = try await provider.generateLinkSummary(
-            content: content,
-            title: extractedTitle,
-            url: urlString
-        )
 
-        // 5. Write result back
-        await context.perform {
-            self.writeSummaryResult(
-                context: context,
-                itemID: snapshot.libraryItemID,
-                summary: result.summary,
-                bullets: result.bullets,
-                estimatedReadTime: result.estimatedReadTime,
-                aiTitle: result.title
+        if let pdfData,
+           let source = processor.summarySource(from: pdfData),
+           let summaryPageCount = DocumentSummaryPolicy.summaryPageCount(forDocumentPages: source.pageCount),
+           !source.text.isEmpty {
+            let result = try await provider.generateDocumentSummary(
+                content: source.text,
+                title: extractedTitle,
+                url: urlString,
+                documentPageCount: source.pageCount,
+                summaryPageCount: summaryPageCount
             )
-            self.markRequestCompleted(context: context, requestID: snapshot.id)
+
+            // A provider may return no pages; writeSummaryResult then stores
+            // this exactly like a plain summary. The page count is only
+            // requested in the prompt, so cap it here.
+            let pages = result.pages
+                .prefix(DocumentSummaryPolicy.maximumSummaryPages)
+                .map { (title: $0.title, content: $0.content) }
+
+            await context.perform {
+                self.writeSummaryResult(
+                    context: context,
+                    itemID: snapshot.libraryItemID,
+                    summary: result.summary,
+                    bullets: result.bullets,
+                    estimatedReadTime: result.estimatedReadTime,
+                    aiTitle: result.title,
+                    pages: pages
+                )
+                self.markRequestCompleted(context: context, requestID: snapshot.id)
+            }
+        } else {
+            let result = try await provider.generateLinkSummary(
+                content: content,
+                title: extractedTitle,
+                url: urlString
+            )
+
+            await context.perform {
+                self.writeSummaryResult(
+                    context: context,
+                    itemID: snapshot.libraryItemID,
+                    summary: result.summary,
+                    bullets: result.bullets,
+                    estimatedReadTime: result.estimatedReadTime,
+                    aiTitle: result.title
+                )
+                self.markRequestCompleted(context: context, requestID: snapshot.id)
+            }
         }
 
         await syncEngine?.enqueuePush()
@@ -528,13 +646,23 @@ actor RequestScheduler {
 
     // MARK: - Core Data Helpers (called within context.perform)
 
+    /// Queue position for a priority; lower runs first. Ranked explicitly
+    /// because the raw strings sort "background" ahead of "userInitiated".
+    private nonisolated static func queueRank(of priority: RequestPriority) -> Int {
+        switch priority {
+        case .userInitiated: return 0
+        case .background: return 1
+        }
+    }
+
     private nonisolated func writeSummaryResult(
         context: NSManagedObjectContext,
         itemID: UUID,
         summary: String,
         bullets: [String],
         estimatedReadTime: Int?,
-        aiTitle: String? = nil
+        aiTitle: String? = nil,
+        pages: [(title: String, content: String)] = []
     ) {
         let fetchRequest = LibraryItem.fetchRequest()
         fetchRequest.predicate = NSPredicate(format: "id == %@", itemID as CVarArg)
@@ -558,6 +686,12 @@ actor RequestScheduler {
         item.updatedAt = Date()
         if item.syncStatus == SyncStatus.synced.rawValue {
             item.syncStatus = SyncStatus.pendingUpdate.rawValue
+        }
+
+        // Only a paged document summary carries pages. A plain summary
+        // leaves whatever pages the item has untouched.
+        if !pages.isEmpty {
+            replacePages(of: item, with: pages, context: context)
         }
         try? context.save()
     }
@@ -681,6 +815,29 @@ actor RequestScheduler {
             item.syncStatus = SyncStatus.pendingUpdate.rawValue
         }
 
+        replacePages(of: item, with: pages, context: context)
+        try? context.save()
+    }
+
+    /// Replaces the item's pages with `pages`, numbered 1...n in order.
+    /// The caller saves.
+    private nonisolated func replacePages(
+        of item: LibraryItem,
+        with pages: [(title: String, content: String)],
+        context: NSManagedObjectContext
+    ) {
+        // Delete the pages of an earlier run first, so a regenerated summary
+        // never ends up with duplicates. They are fetched rather than read
+        // from `item.pages` so the relationship is not mutated while it is
+        // being enumerated.
+        let existingPagesFetch = PagedItem.fetchRequest()
+        existingPagesFetch.predicate = NSPredicate(format: "libraryItem == %@", item)
+        if let existingPages = try? context.fetch(existingPagesFetch) {
+            for page in existingPages {
+                context.delete(page)
+            }
+        }
+
         for (index, page) in pages.enumerated() {
             let _ = PagedItem(
                 context: context,
@@ -690,7 +847,6 @@ actor RequestScheduler {
                 libraryItem: item
             )
         }
-        try? context.save()
     }
 
     private nonisolated func markRequestCompleted(context: NSManagedObjectContext, requestID: UUID) {
