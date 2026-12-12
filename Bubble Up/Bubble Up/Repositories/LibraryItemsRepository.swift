@@ -106,7 +106,7 @@ final class LibraryItemsRepository {
                 let _ = PendingRequest(
                     context: viewContext,
                     libraryItemID: existingID,
-                    requestType: "book_summary",
+                    requestType: length.bookRequestType,
                     priority: .userInitiated
                 )
                 saveViewContext()
@@ -131,7 +131,7 @@ final class LibraryItemsRepository {
         let _ = PendingRequest(
             context: viewContext,
             libraryItemID: itemID,
-            requestType: "book_summary",
+            requestType: length.bookRequestType,
             priority: .userInitiated
         )
 
@@ -179,82 +179,6 @@ final class LibraryItemsRepository {
         notifySync()
     }
 
-    /// Called by RequestScheduler when an AI summary completes.
-    func writeSummaryResult(
-        itemID: UUID,
-        summary: String,
-        bullets: [String],
-        estimatedReadTime: Int? = nil,
-        context: NSManagedObjectContext? = nil
-    ) {
-        let ctx = context ?? viewContext
-        let fetchRequest = LibraryItem.fetchRequest()
-        fetchRequest.predicate = NSPredicate(format: "id == %@", itemID as CVarArg)
-        fetchRequest.fetchLimit = 1
-
-        guard let item = try? ctx.fetch(fetchRequest).first else { return }
-
-        item.summary = summary
-        item.summaryBulletsArray = bullets
-        item.summaryStatusEnum = .completed
-        if let readTime = estimatedReadTime {
-            item.estimatedReadTime = Int16(readTime)
-        }
-        item.updatedAt = Date()
-        markForSync(item)
-
-        try? ctx.save()
-        notifySync()
-    }
-
-    /// Called by RequestScheduler when a book summary completes.
-    func writeBookSummaryResult(
-        itemID: UUID,
-        summary: String,
-        elevatorPitch: String,
-        pages: [(title: String, content: String)],
-        context: NSManagedObjectContext? = nil
-    ) {
-        let ctx = context ?? viewContext
-        let fetchRequest = LibraryItem.fetchRequest()
-        fetchRequest.predicate = NSPredicate(format: "id == %@", itemID as CVarArg)
-        fetchRequest.fetchLimit = 1
-
-        guard let item = try? ctx.fetch(fetchRequest).first else { return }
-
-        item.summary = summary
-        item.summaryBulletsArray = [elevatorPitch]
-        item.summaryStatusEnum = .completed
-        item.updatedAt = Date()
-
-        // Create paged items
-        for (index, page) in pages.enumerated() {
-            let _ = PagedItem(
-                context: ctx,
-                pageNumber: Int16(index + 1),
-                pageTitle: page.title,
-                content: page.content,
-                libraryItem: item
-            )
-        }
-        markForSync(item)
-
-        try? ctx.save()
-        notifySync()
-    }
-
-    func markSummaryFailed(itemID: UUID, context: NSManagedObjectContext? = nil) {
-        let ctx = context ?? viewContext
-        let fetchRequest = LibraryItem.fetchRequest()
-        fetchRequest.predicate = NSPredicate(format: "id == %@", itemID as CVarArg)
-        fetchRequest.fetchLimit = 1
-
-        guard let item = try? ctx.fetch(fetchRequest).first else { return }
-        item.summaryStatusEnum = .failed
-        item.updatedAt = Date()
-        try? ctx.save()
-    }
-
     // MARK: - Delete
 
     func deleteItem(_ item: LibraryItem) {
@@ -290,7 +214,7 @@ final class LibraryItemsRepository {
             libraryItemID: itemID,
             requestType: {
                 switch item.itemTypeEnum {
-                case .bookSummary: return "book_summary"
+                case .bookSummary: return self.failedBookRequestType(for: itemID) ?? "book_summary"
                 case .youtube: return "youtube_summary"
                 case .pdf: return "pdf_summary"
                 case .image: return "image_process"
@@ -305,6 +229,23 @@ final class LibraryItemsRepository {
         if let scheduler = requestScheduler {
             Task { await scheduler.notifyNewRequest() }
         }
+    }
+
+    /// Request type of this item's most recent failed request, if it is a book
+    /// summary request, so a retry keeps the length the user originally chose.
+    private func failedBookRequestType(for libraryItemID: UUID) -> String? {
+        let fetchRequest = PendingRequest.fetchRequest()
+        fetchRequest.predicate = NSPredicate(
+            format: "libraryItemID == %@ AND status == %@",
+            libraryItemID as CVarArg,
+            RequestStatus.failed.rawValue
+        )
+        fetchRequest.sortDescriptors = [NSSortDescriptor(key: "createdAt", ascending: false)]
+        fetchRequest.fetchLimit = 1
+
+        guard let requestType = (try? viewContext.fetch(fetchRequest))?.first?.requestType,
+              SummaryLength(bookRequestType: requestType) != nil else { return nil }
+        return requestType
     }
 
     // MARK: - Duplicate Detection
