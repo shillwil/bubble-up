@@ -16,6 +16,8 @@ struct ExtractedContent: Sendable {
     let thumbnailURL: URL?
     let estimatedReadTime: Int?
     let contentMimeType: String
+    /// Total page count for paged sources (PDFs); nil otherwise.
+    var pageCount: Int? = nil
 }
 
 enum ContentProcessorError: Error, LocalizedError {

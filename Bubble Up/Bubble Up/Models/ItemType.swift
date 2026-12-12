@@ -17,6 +17,28 @@ enum SummaryLength: String, CaseIterable, Sendable {
     case full
 }
 
+/// A book summary's length travels with its queued request as the request
+/// type, so the scheduler can honor it without a Core Data schema change.
+nonisolated extension SummaryLength {
+    /// `PendingRequest.requestType` for a book summary of this length.
+    var bookRequestType: String {
+        switch self {
+        case .short: return "book_summary_short"
+        case .full: return "book_summary"
+        }
+    }
+
+    /// The length encoded in a book summary request type, or nil if
+    /// `requestType` is not a book summary request.
+    init?(bookRequestType requestType: String) {
+        switch requestType {
+        case "book_summary_short": self = .short
+        case "book_summary": self = .full
+        default: return nil
+        }
+    }
+}
+
 /// Status of an AI summary generation request.
 enum SummaryStatus: String, Sendable {
     case pending

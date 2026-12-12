@@ -16,6 +16,24 @@ protocol SummaryProvider: Sendable {
         author: String?,
         length: SummaryLength
     ) async throws -> BookSummaryResult
+
+    /// Paged summary of a long document (a PDF of
+    /// `DocumentSummaryPolicy.minimumDocumentPages` pages or more).
+    ///
+    /// `content` is already sized for the model by `PDFProcessor.summarySource`
+    /// (the whole text, or sections sampled evenly across the document), so
+    /// implementations must send it as given rather than truncating it again.
+    /// `summaryPageCount` is the exact number of pages to return.
+    ///
+    /// A provider that cannot produce pages may return an empty `pages`
+    /// array; the caller then stores a plain summary.
+    func generateDocumentSummary(
+        content: String,
+        title: String?,
+        url: String,
+        documentPageCount: Int,
+        summaryPageCount: Int
+    ) async throws -> DocumentSummaryResult
 }
 
 // MARK: - Response DTOs
@@ -46,6 +64,17 @@ struct BookSummaryResult: Sendable, Codable {
         let title: String
         let content: String
     }
+}
+
+/// A link-style summary (title, overview, bullets) plus book-style pages.
+struct DocumentSummaryResult: Sendable, Codable {
+    /// AI-generated concise title; optional for the same reason as
+    /// `SummaryResult.title`.
+    let title: String?
+    let summary: String
+    let bullets: [String]
+    let estimatedReadTime: Int?
+    let pages: [BookSummaryResult.BookPage]
 }
 
 // MARK: - Errors
